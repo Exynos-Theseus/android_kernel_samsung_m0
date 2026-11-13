@@ -1629,6 +1629,10 @@ static unsigned int mmc_erase_timeout(struct mmc_card *card,
 static int mmc_do_erase(struct mmc_card *card, sector_t from,
 			sector_t to, unsigned int arg)
 {
+	/* Last line of defence before CMD35/36/38 (or CMD32/33) */
+	if (WARN_ON_ONCE(mmc_card_theseus_no_erase(card)))
+		return -EOPNOTSUPP;
+
 	struct mmc_command cmd = {};
 	unsigned int qty = 0, busy_timeout = 0;
 	bool use_r1b_resp;
@@ -1805,6 +1809,12 @@ int mmc_erase(struct mmc_card *card, sector_t from, unsigned int nr,
 
 	int err;
 
+	if (mmc_card_theseus_no_erase(card)) {
+		pr_warn_ratelimited("%s: theseus: refusing erase (arg 0x%08x)\n",
+				    mmc_hostname(card->host), arg);
+		return -EOPNOTSUPP;
+	}
+
 	if (!(card->csd.cmdclass & CCC_ERASE))
 		return -EOPNOTSUPP;
 
@@ -1861,12 +1871,16 @@ EXPORT_SYMBOL(mmc_erase);
 
 bool mmc_card_can_erase(struct mmc_card *card)
 {
+	if (mmc_card_theseus_no_erase(card))
+		return false;
 	return (card->csd.cmdclass & CCC_ERASE && card->erase_size);
 }
 EXPORT_SYMBOL(mmc_card_can_erase);
 
 bool mmc_card_can_trim(struct mmc_card *card)
 {
+	if (mmc_card_theseus_no_erase(card))
+		return false;
 	return ((card->ext_csd.sec_feature_support & EXT_CSD_SEC_GB_CL_EN) &&
 		(!(card->quirks & MMC_QUIRK_TRIM_BROKEN)));
 }
@@ -1874,6 +1888,8 @@ EXPORT_SYMBOL(mmc_card_can_trim);
 
 bool mmc_card_can_discard(struct mmc_card *card)
 {
+	if (mmc_card_theseus_no_erase(card))
+		return false;
 	/*
 	 * As there's no way to detect the discard support bit at v4.5
 	 * use the s/w feature support filed.
@@ -1884,6 +1900,8 @@ EXPORT_SYMBOL(mmc_card_can_discard);
 
 bool mmc_card_can_sanitize(struct mmc_card *card)
 {
+	if (mmc_card_theseus_no_erase(card))
+		return false;
 	if (!mmc_card_can_trim(card) && !mmc_card_can_erase(card))
 		return false;
 	if (card->ext_csd.sec_feature_support & EXT_CSD_SEC_SANITIZE)
@@ -1893,6 +1911,8 @@ bool mmc_card_can_sanitize(struct mmc_card *card)
 
 bool mmc_card_can_secure_erase_trim(struct mmc_card *card)
 {
+	if (mmc_card_theseus_no_erase(card))
+		return false;
 	return ((card->ext_csd.sec_feature_support & EXT_CSD_SEC_ER_EN) &&
 		!(card->quirks & MMC_QUIRK_SEC_ERASE_TRIM_BROKEN));
 }
