@@ -5,6 +5,7 @@
  *  Copyright 2006-2007 Pierre Ossman
  */
 
+#include <linux/delay.h>
 #include <linux/slab.h>
 #include <linux/export.h>
 #include <linux/types.h>
@@ -865,13 +866,40 @@ int mmc_bus_test(struct mmc_card *card, u8 bus_width)
 	return mmc_send_bus_test(card, card->host, MMC_BUS_TEST_R, width);
 }
 
+/*
+ * Hardening of the VTU00M 0xf1 workaround.
+ *
+ * The workaround writes Samsung's fix into the eMMC controller RAM with
+ * CMD35/CMD36/CMD38 while the card is in the vendor mode entered with CMD62.
+ * Outside that mode the same commands are a real erase of user-area sectors,
+ * so they are only sent when theseus_movi_erase_allowed() holds:
+ *  - the card is a VTU00M with PRV 0xf1,
+ *  - its SMART report named the affected firmware (movi_ops == THESEUS_MOVI_PATCH),
+ *  - and both CMD62 commands that enter the patch mode completed with a clean
+ *    R1 status (theseus_movi_vendor, set only in mmc_start_movi_operation()).
+ * Every response is checked for R1 error bits; any error aborts the sequence,
+ * leaves the vendor mode and fails the card initialisation, so the card is
+ * never used in an unknown state.  The CMD13 polls are bounded.
+ *
+ * The rest of the Theseus brick-bug guard (mmc_do_erase(), mmc_erase(), the
+ * ioctl filter, the queue limits) is unchanged and still refuses every other
+ * erase-class command for this card.
+ */
+#define THESEUS_MOVI_STATUS_TRIES	1000
+
+static bool theseus_movi_erase_allowed(const struct mmc_card *card)
+{
+	return card && !strncmp(card->cid.prod_name, "VTU00M", 6) &&
+	       card->cid.prv == 0xf1 &&
+	       card->movi_ops == THESEUS_MOVI_PATCH &&
+	       card->theseus_movi_vendor;
+}
+
 static int mmc_send_cmd(struct mmc_host *host,
 			u32 opcode, u32 arg, unsigned int flags, u32 *resp)
 {
+	struct mmc_command cmd = {};
 	int err;
-	struct mmc_command cmd;
-
-	memset(&cmd, 0, sizeof(struct mmc_command));
 
 	cmd.opcode = opcode;
 	cmd.arg = arg;
@@ -879,83 +907,119 @@ static int mmc_send_cmd(struct mmc_host *host,
 	*resp = 0;
 
 	err = mmc_wait_for_cmd(host, &cmd, 0);
+	if (err) {
+		pr_err("%s: theseus-mmc: VTU00M CMD%u (arg 0x%08x) failed: %d\n",
+		       mmc_hostname(host), opcode, arg, err);
+		return err;
+	}
 
-	if (!err)
-		*resp = cmd.resp[0];
-	else
-		printk(KERN_ERR "[CMD%d] FAILED!!\n", cmd.opcode);
+	*resp = cmd.resp[0];
+	if (R1_STATUS(*resp)) {
+		pr_err("%s: theseus-mmc: VTU00M CMD%u (arg 0x%08x) status 0x%08x\n",
+		       mmc_hostname(host), opcode, arg, *resp);
+		return -EIO;
+	}
 
-	return err;
+	return 0;
+}
+
+/* CMD13 until READY_FOR_DATA, bounded */
+static int mmc_movi_wait_ready(struct mmc_host *host)
+{
+	u32 resp;
+	int i, err;
+
+	for (i = 0; i < THESEUS_MOVI_STATUS_TRIES; i++) {
+		err = mmc_send_cmd(host, MMC_SEND_STATUS, host->card->rca << 16,
+				   MMC_RSP_SPI_R2 | MMC_RSP_R1 | MMC_CMD_AC,
+				   &resp);
+		if (err)
+			return err;
+		if (resp & R1_READY_FOR_DATA)
+			return 0;
+		usleep_range(1000, 2000);
+	}
+
+	pr_err("%s: theseus-mmc: VTU00M not ready after CMD62/CMD38\n",
+	       mmc_hostname(host));
+	return -ETIMEDOUT;
 }
 
 static int mmc_movi_cmd(struct mmc_host *host, u32 arg)
 {
-	int err;
 	u32 resp;
+	int err;
 
-	err = mmc_send_cmd(host, 62, arg,
-			MMC_RSP_R1B | MMC_CMD_AC, &resp);
+	err = mmc_send_cmd(host, 62, arg, MMC_RSP_R1B | MMC_CMD_AC, &resp);
 	mdelay(10);
+	if (err)
+		return err;
 
-	if (!err)
-		do {
-			err = mmc_send_cmd(host, MMC_SEND_STATUS,
-				host->card->rca << 16,
-				MMC_RSP_SPI_R2 | MMC_RSP_R1 | MMC_CMD_AC,
-				&resp);
-			if (err) {
-				printk(KERN_ERR "CMD13(VC) failed\n");
-				break;
-				}
-			/*wait until READY_FOR_DATA*/
-			} while (!(resp & 1<<8));
-
-	return err;
+	return mmc_movi_wait_ready(host);
 }
 
 static int mmc_movi_erase_cmd(struct mmc_host *host, u32 arg1, u32 arg2)
 {
-	int err;
 	u32 resp;
+	int err;
+
+	if (!theseus_movi_erase_allowed(host->card)) {
+		pr_err("%s: theseus-mmc: refusing VTU00M patch write outside the patch mode\n",
+		       mmc_hostname(host));
+		return -EPERM;
+	}
 
 	err = mmc_send_cmd(host, MMC_ERASE_GROUP_START, arg1,
-					MMC_RSP_R1 | MMC_CMD_AC, &resp);
+			   MMC_RSP_R1 | MMC_CMD_AC, &resp);
 	if (err)
 		return err;
 
 	err = mmc_send_cmd(host, MMC_ERASE_GROUP_END, arg2,
-					MMC_RSP_R1 | MMC_CMD_AC, &resp);
+			   MMC_RSP_R1 | MMC_CMD_AC, &resp);
 	if (err)
 		return err;
 
-	err = mmc_send_cmd(host, MMC_ERASE, 0,
-					MMC_RSP_R1B | MMC_CMD_AC, &resp);
-	if (!err)
-		do {
-			err = mmc_send_cmd(host, MMC_SEND_STATUS,
-				host->card->rca << 16,
-				MMC_RSP_SPI_R2 | MMC_RSP_R1 | MMC_CMD_AC,
-				&resp);
-			if (err) {
-				printk(KERN_ERR "CMD13(VC) failed\n");
-				break;
-				}
-			/*wait until READY_FOR_DATA*/
-			} while (!(resp & 1<<8));
+	err = mmc_send_cmd(host, MMC_ERASE, 0, MMC_RSP_R1B | MMC_CMD_AC, &resp);
+	if (err)
+		return err;
 
-	return err;
+	return mmc_movi_wait_ready(host);
 }
 
+/* Enter a vendor mode: CMD62 0xEFAC62EC, then CMD62 <mode> */
+static int mmc_movi_enter(struct mmc_card *card, u32 mode)
+{
+	int err;
+
+	err = mmc_movi_cmd(card->host, 0xEFAC62EC);
+	if (err)
+		return err;
+
+	return mmc_movi_cmd(card->host, mode);
+}
+
+/* Leave the vendor mode: CMD62 0xEFAC62EC, then CMD62 0x00DECCEE */
+static int mmc_movi_exit(struct mmc_card *card)
+{
+	int err;
+
+	card->theseus_movi_vendor = false;
+
+	err = mmc_movi_cmd(card->host, 0xEFAC62EC);
+	if (err)
+		return err;
+
+	return mmc_movi_cmd(card->host, 0x00DECCEE);
+}
 
 static int mmc_movi_read_req(struct mmc_card *card,
-					void *data_buf, u32 arg, u32 blocks)
+			     void *data_buf, u32 arg, u32 blocks)
 {
-	struct mmc_request mrq = {0};
-	struct mmc_command cmd = {0};
-	struct mmc_data data = {0};
+	struct mmc_request mrq = {};
+	struct mmc_command cmd = {};
+	struct mmc_data data = {};
 	struct scatterlist sg;
 
-	/*send request*/
 	mrq.cmd = &cmd;
 	mrq.data = &data;
 
@@ -964,7 +1028,6 @@ static int mmc_movi_read_req(struct mmc_card *card,
 	else
 		cmd.opcode = MMC_READ_SINGLE_BLOCK;
 	cmd.arg = arg;
-
 	cmd.flags = MMC_RSP_SPI_R1 | MMC_RSP_R1 | MMC_CMD_ADTC;
 
 	data.blksz = 512;
@@ -973,6 +1036,7 @@ static int mmc_movi_read_req(struct mmc_card *card,
 	data.sg = &sg;
 	data.sg_len = 1;
 
+	/* data_buf is kmalloc()ed: DMA must not target the stack */
 	sg_init_one(&sg, data_buf, data.blksz * data.blocks);
 
 	mmc_set_data_timeout(&data, card);
@@ -988,83 +1052,84 @@ static int mmc_movi_read_req(struct mmc_card *card,
 	return 0;
 }
 
+/*
+ * Read the SMART report in vendor mode.  Returns THESEUS_MOVI_PATCH when the
+ * firmware date is the affected one (2012-04-13), 0 for any other date, or a
+ * negative error.  Leaves the vendor mode in every case.
+ */
 int mmc_start_movi_smart(struct mmc_card *card)
 {
-	int err;
-	u8 data_buf[512];
-	u32 date = 0;
+	u8 *data_buf;
+	u32 date;
+	int err, err2;
 
-	err = mmc_movi_cmd(card->host, 0xEFAC62EC);
-	if (err)
+	data_buf = kmalloc(512, GFP_KERNEL);
+	if (!data_buf)
+		return -ENOMEM;
+
+	err = mmc_movi_enter(card, 0x0000CCEE);
+	if (!err)
+		err = mmc_movi_read_req(card, data_buf, 0x1000, 1);
+
+	err2 = mmc_movi_exit(card);
+	if (!err)
+		err = err2;
+	if (err) {
+		kfree(data_buf);
 		return err;
+	}
 
-	err = mmc_movi_cmd(card->host, 0x0000CCEE);
-	if (err)
-		return err;
+	date = (data_buf[327] << 24) | (data_buf[326] << 16) |
+	       (data_buf[325] << 8) | data_buf[324];
+	kfree(data_buf);
 
-	err = mmc_movi_read_req(card, (void *)data_buf, 0x1000, 1);
-	if (err)
-		return err;
+	card->theseus_movi_date = date;
+	if (date != 0x20120413)
+		return 0;
 
-	err = mmc_movi_cmd(card->host, 0xEFAC62EC);
-	if (err)
-		return err;
-
-	err = mmc_movi_cmd(card->host, 0x00DECCEE);
-	if (err)
-		return err;
-
-	date = ((data_buf[327] << 24) | (data_buf[326] << 16) |
-				(data_buf[325] << 8) | data_buf[324]);
-
-	if (date !=  0x20120413) {
-		err = -1;
-		return err;
-		}
-
-	return 0x2;
+	return THESEUS_MOVI_PATCH;
 }
 EXPORT_SYMBOL_GPL(mmc_start_movi_smart);
 
+/*
+ * Write Samsung's fix into the controller RAM.  A no-op unless the card was
+ * identified as the affected VTU00M 0xf1 firmware.  Needed after every power
+ * cycle of the card (the RAM patch is lost), so it also runs on re-init.
+ */
 int mmc_start_movi_operation(struct mmc_card *card)
 {
-	int err = 0;
+	int err, err2;
 
-	if (card->movi_ops != 0x2)
+	if (card->movi_ops != THESEUS_MOVI_PATCH)
 		return 0;
 
-	err = mmc_movi_cmd(card->host, 0xEFAC62EC);
-	if (err)
-		return err;
-	err = mmc_movi_cmd(card->host, 0x10210000);
-	if (err)
-		return err;
+	err = mmc_movi_enter(card, 0x10210000);
+	if (!err) {
+		card->theseus_movi_vendor = true;
 
-	err = mmc_movi_erase_cmd(card->host, 0x00040300, 0x4A03B510);
-	if (err)
-		return err;
-	err = mmc_movi_erase_cmd(card->host, 0x00040304, 0x28004790);
-	if (err)
-		return err;
-	err = mmc_movi_erase_cmd(card->host, 0x00040308, 0xE7FED100);
-	if (err)
-		return err;
-	err = mmc_movi_erase_cmd(card->host, 0x0004030C, 0x0000BD10);
-	if (err)
-		return err;
-	err = mmc_movi_erase_cmd(card->host, 0x00040310, 0x00059D73);
-	if (err)
-		return err;
-	err = mmc_movi_erase_cmd(card->host, 0x0005C7EA, 0xFD89F7E3);
-	if (err)
-		return err;
+		err = mmc_movi_erase_cmd(card->host, 0x00040300, 0x4A03B510);
+		if (!err)
+			err = mmc_movi_erase_cmd(card->host, 0x00040304, 0x28004790);
+		if (!err)
+			err = mmc_movi_erase_cmd(card->host, 0x00040308, 0xE7FED100);
+		if (!err)
+			err = mmc_movi_erase_cmd(card->host, 0x0004030C, 0x0000BD10);
+		if (!err)
+			err = mmc_movi_erase_cmd(card->host, 0x00040310, 0x00059D73);
+		if (!err)
+			err = mmc_movi_erase_cmd(card->host, 0x0005C7EA, 0xFD89F7E3);
+	}
 
-	err = mmc_movi_cmd(card->host, 0xEFAC62EC);
+	err2 = mmc_movi_exit(card);
+	if (!err)
+		err = err2;
+
 	if (err)
-		return err;
-	err = mmc_movi_cmd(card->host, 0x00DECCEE);
-	if (err)
-		return err;
+		pr_err("%s: theseus-mmc: VTU00M 0xf1 firmware patch FAILED (%d), card not used\n",
+		       mmc_hostname(card->host), err);
+	else
+		pr_info("%s: theseus-mmc: VTU00M 0xf1 firmware patch applied\n",
+			mmc_hostname(card->host));
 
 	return err;
 }

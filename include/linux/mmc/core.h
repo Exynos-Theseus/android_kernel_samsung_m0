@@ -185,6 +185,8 @@ int mmc_hw_reset(struct mmc_card *card);
 int mmc_sw_reset(struct mmc_card *card);
 void mmc_set_data_timeout(struct mmc_data *data, const struct mmc_card *card);
 
+/* Movi_ops value of a VTU00M 0xf1 that needs the RAM patch */
+#define THESEUS_MOVI_PATCH	0x2
 int mmc_start_movi_smart(struct mmc_card *card);
 int mmc_start_movi_operation(struct mmc_card *card);
 

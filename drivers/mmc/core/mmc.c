@@ -2401,6 +2401,37 @@ static const struct mmc_bus_ops mmc_ops = {
 };
 
 /*
+ * Exynos Theseus: VTU00M 0xf1 sudden-death workaround, first initialisation.
+ * Only a VTU00M with PRV 0xf1 is asked for its SMART report; only the
+ * affected firmware date sets movi_ops, which is what lets
+ * mmc_start_movi_operation() write the patch.
+ */
+static int theseus_movi_setup(struct mmc_card *card)
+{
+	int smart;
+
+	if (strncmp(card->cid.prod_name, "VTU00M", 6) || card->cid.prv != 0xf1) {
+		pr_info("%s: theseus-mmc: %s PRV 0x%02x is not VTU00M 0xf1, no firmware patch\n",
+			mmc_hostname(card->host), card->cid.prod_name, card->cid.prv);
+		return 0;
+	}
+
+	smart = mmc_start_movi_smart(card);
+	if (smart < 0) {
+		pr_err("%s: theseus-mmc: VTU00M 0xf1 SMART read failed (%d), card not used\n",
+		       mmc_hostname(card->host), smart);
+		return smart;
+	}
+	if (smart == THESEUS_MOVI_PATCH)
+		card->movi_ops = THESEUS_MOVI_PATCH;
+	else
+		pr_info("%s: theseus-mmc: VTU00M 0xf1 firmware date 0x%08x, no firmware patch needed\n",
+			mmc_hostname(card->host), card->theseus_movi_date);
+
+	return mmc_start_movi_operation(card);
+}
+
+/*
  * Starting point for MMC card init.
  */
 int mmc_attach_mmc(struct mmc_host *host)
@@ -2448,21 +2479,23 @@ int mmc_attach_mmc(struct mmc_host *host)
 	if (err)
 		goto err;
 
+	/*
+	 * Identify the VTU00M 0xf1 sudden-death firmware and
+	 * patch it while the host is still claimed and before the card is added,
+	 * i.e. before any block I/O.  A card whose SMART report cannot be read
+	 * or whose patch fails is not used at all.
+	 */
+	err = theseus_movi_setup(host->card);
+	if (err) {
+		mmc_remove_card(host->card);
+		host->card = NULL;
+		goto err;
+	}
+
 	mmc_release_host(host);
 	err = mmc_add_card(host->card);
 	if (err)
 		goto remove_card;
-
-	if (!strncmp(host->card->cid.prod_name, "VTU00M", 6) &&
-			(host->card->cid.prv == 0xf1) &&
-			(mmc_start_movi_smart(host->card) == 0x2))
-		host->card->movi_ops = 0x2;
-
-	err = mmc_start_movi_operation(host->card);
-	if (err) {
-		pr_warn("%s: movi operation failed\n", mmc_hostname(host));
-		goto remove_card;
-	}
 
 	mmc_claim_host(host);
 	return 0;

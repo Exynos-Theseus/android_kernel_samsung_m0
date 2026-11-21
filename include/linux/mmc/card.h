@@ -386,6 +386,9 @@ struct mmc_card {
 
 	struct workqueue_struct *complete_wq;	/* Private workqueue */
 	unsigned int movi_ops;
+	/* In the VTU00M patch mode; SMART firmware date */
+	bool theseus_movi_vendor;
+	u32 theseus_movi_date;
 };
 
 static inline bool mmc_large_sector(struct mmc_card *card)
