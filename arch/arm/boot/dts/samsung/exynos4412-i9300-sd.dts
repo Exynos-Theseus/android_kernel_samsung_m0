@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Samsung's Exynos4412 based M0 (GT-I9300) board, Exynos Theseus Android
+ * booted from the microSD card
+ *
+ * Android on the card never uses the internal eMMC: its controller is
+ * disabled, so no block device for it exists.
+ */
+
+#include "exynos4412-i9300.dts"
+
+&mshc_0 {
+	status = "disabled";
+};

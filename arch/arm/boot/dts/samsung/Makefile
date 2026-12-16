@@ -13,6 +13,7 @@ dtb-$(CONFIG_ARCH_EXYNOS4) += \
 	exynos4212-tab3-lte8.dtb \
 	exynos4212-tab3-wifi8.dtb \
 	exynos4412-i9300.dtb \
+	exynos4412-i9300-sd.dtb \
 	exynos4412-i9305.dtb \
 	exynos4412-itop-elite.dtb \
 	exynos4412-n710x.dtb \
